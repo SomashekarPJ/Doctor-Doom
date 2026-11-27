@@ -86,3 +86,23 @@ One NVIDIA **RTX 3090 (24 GB)** shared between evaluation workers. Each agent ge
 - Change anything you want **during training**. Evaluation uses the **vanilla engine**, the
   official wrapper and **unseen maps**.
 - Create the repo during the hackathon. Libraries are fine; the core architecture and training must be yours.
+
+## Live Demo Tour (`train.watch --tour`)
+
+Watch the trained `DoomSpatialMemoryNet` agent play all tiers continuously back-to-back (`two_rooms.wad`, procedural Tiers 1–4, and `freedoom2.wad:MAP01`) alongside its live `24x24` egocentric spatial memory HUD (100% offline):
+
+```bash
+# Optional on a fresh clone: generate local Tier 1-4 WADs for the full 6-map tour
+uv run python -m train.wad_gen
+
+# Continuous multi-tier + Freedoom2 live showcase tour
+uv run python -m train.watch --tour
+```
+
+On Windows PowerShell/CMD:
+
+```powershell
+.\.venv\Scripts\python.exe -m train.watch --tour
+```
+
+Tip: pass `--fps 20` for faster playback (`8.75` is DOOM real-time) or `--device cuda` to infer on GPU. Press `Esc` or close the window to exit.
