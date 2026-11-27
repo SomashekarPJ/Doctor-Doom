@@ -55,6 +55,8 @@ class FastTrainingDoomEnv(DoomEnv):
         map_name: str = "MAP01",
         *,
         episode_ticks: int = DEFAULT_EPISODE_TICKS,
+        doom_skill: int = SKILL,
+        god_mode: bool = False,
     ):
         self.observation_space = S.observation_space()
         self.action_space = S.action_space()
@@ -62,6 +64,8 @@ class FastTrainingDoomEnv(DoomEnv):
         self.wad = str(Path(wad).resolve())
         self.map_name = map_name.upper()
         self.episode_ticks = int(episode_ticks)
+        self.doom_skill = int(doom_skill)
+        self.god_mode = bool(god_mode)
         self.render_buffers = False
         self.mapinfo = load_mapinfo(self.wad, self.map_name)
 
@@ -69,7 +73,7 @@ class FastTrainingDoomEnv(DoomEnv):
         g.set_doom_game_path(IWAD)
         g.set_doom_scenario_path(self.wad)
         g.set_doom_map(self.map_name)
-        g.set_doom_skill(SKILL)
+        g.set_doom_skill(self.doom_skill)
         g.set_mode(vd.Mode.PLAYER)
         g.set_window_visible(False)
         g.set_sound_enabled(False)
@@ -101,6 +105,12 @@ class FastTrainingDoomEnv(DoomEnv):
         self._exit_reached = False
         self._closed = False
 
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        obs, info = super().reset(seed=seed, options=options)
+        if self.god_mode:
+            self._game.send_game_command("iddqd")
+        return obs, info
+
 
 class DoomTrainingWrapper(gym.Wrapper):
     """Wraps DoomEnv with dense spatial/progression/combat shaping and 3 auxiliary supervision targets."""
@@ -120,14 +130,18 @@ class DoomTrainingWrapper(gym.Wrapper):
         self.stall_penalty = stall_penalty
 
         self._visited_cells: set[tuple[int, int]] = set()
+        self._post_key_cells: set[tuple[int, int]] = set()
+        self._post_lock_cells: set[tuple[int, int]] = set()
         self._opened_doors: set[int] = set()
         self._opened_locked: set[int] = set()
         self._prev_keys_sum = 0.0
         self._prev_kills = 0
         self._prev_damage = 0.0
+        self._prev_health = 100.0
         self._prev_items = 0
         self._prev_ammo = 0.0
         self._prev_ceil: np.ndarray | None = None
+        self._prev_rising: np.ndarray | None = None
         self._prev_action = np.zeros(len(S.BUTTONS), dtype=np.int8)
         self._key_seen = False
         self._locked_seen = False
@@ -138,14 +152,18 @@ class DoomTrainingWrapper(gym.Wrapper):
         obs, info = self.env.reset(**kwargs)
         st = self.env.unwrapped.privileged_state()
         self._visited_cells = {(int(st["x"] // 96), int(st["y"] // 96))}
+        self._post_key_cells = set()
+        self._post_lock_cells = set()
         self._opened_doors = set()
         self._opened_locked = set()
         self._prev_keys_sum = float(np.sum(st["keys"]))
         self._prev_kills = int(st["kills"])
         self._prev_damage = float(st["damage_taken"])
+        self._prev_health = float(st["health"])
         self._prev_items = int(st["items"])
         self._prev_ammo = float(obs["vitals"][S.VITALS_INDEX["selected_weapon_ammo"]])
         self._prev_ceil = None if st["sector_ceiling"] is None else st["sector_ceiling"].copy()
+        self._prev_rising = None
         self._prev_action = np.zeros(len(S.BUTTONS), dtype=np.int8)
         self._key_seen = False
         self._locked_seen = False
@@ -167,11 +185,19 @@ class DoomTrainingWrapper(gym.Wrapper):
 
         reward = -0.004  # step penalty
 
-        # 1. Exploration: +cell_bonus per new 96x96 grid cell
+        # 1. Exploration: initial + post-key backtracking + post-unlock exit exploration
         cell = (int(st["x"] // 96), int(st["y"] // 96))
         if cell not in self._visited_cells:
             self._visited_cells.add(cell)
             reward += self.cell_bonus
+
+        keys_sum = float(np.sum(st["keys"]))
+        if keys_sum > 0.5 and cell not in self._post_key_cells:
+            self._post_key_cells.add(cell)
+            reward += max(0.06, self.cell_bonus * 1.4)
+        if len(self._opened_locked) > 0 and cell not in self._post_lock_cells:
+            self._post_lock_cells.add(cell)
+            reward += max(0.08, self.cell_bonus * 1.8)
 
         # Optional anti-stall penalty over 8 decisions
         self._pos_history.append((st["x"], st["y"]))
@@ -180,74 +206,92 @@ class DoomTrainingWrapper(gym.Wrapper):
             if ((st["x"] - ox) ** 2 + (st["y"] - oy) ** 2) < 16.0**2:
                 reward -= self.stall_penalty
 
-        # 2. Keycard pickup (+3.0 per key) & post-keycard locked-door sighting
-        keys_sum = float(np.sum(st["keys"]))
+        # 2. Keycard pickup (+4.0 per key) & post-keycard locked-door sighting
         if keys_sum > self._prev_keys_sum:
-            reward += 3.0 * (keys_sum - self._prev_keys_sum)
+            reward += 4.0 * (keys_sum - self._prev_keys_sum)
         self._prev_keys_sum = keys_sum
         if keys_sum > 0.5 and not self._post_key_locked_bonus:
             if np.any(s_obs["rays"]["hit_type"] == RAY_LOCKED):
                 self._post_key_locked_bonus = True
-                reward += 0.6
+                reward += 1.0
 
-        # 3. Doors & locked doors opening
+        # 3. Doors & locked doors opening (+ prevent reversing rising doors)
         ceil = st["sector_ceiling"]
         dlock = st["door_lock"]
+        cur_rising = None
         if ceil is not None and dlock is not None and self._prev_ceil is not None:
-            rising = ceil > (self._prev_ceil + 1.0)
-            for sid in np.flatnonzero(rising & (dlock >= 0)):
+            cur_rising = ceil > (self._prev_ceil + 1.0)
+            for sid in np.flatnonzero(cur_rising & (dlock >= 0)):
                 sid_i = int(sid)
                 if dlock[sid_i] > 0 and sid_i not in self._opened_locked:
                     self._opened_locked.add(sid_i)
-                    reward += 4.0
+                    reward += 6.0
                 elif dlock[sid_i] == 0 and sid_i not in self._opened_doors:
                     self._opened_doors.add(sid_i)
-                    reward += 0.5
+                    reward += 0.6
         if ceil is not None:
             self._prev_ceil = ceil.copy()
 
-        # Small USE discovery reward when pressing USE on button-down right in front of a closed door
-        if self.door_use_bonus > 0.0 and obs_prev is not None and act_arr[7] == 1 and self._prev_action[7] == 0:
-            front_idx = (62, 63, 0, 1, 2)
-            r_hit = obs_prev["rays"]["hit_type"][list(front_idx)]
-            r_dist = obs_prev["rays"]["distance"][list(front_idx)]
-            near_door = np.any(((r_hit == RAY_DOOR) | ((r_hit == RAY_LOCKED) & (keys_sum > 0.5))) & (r_dist < (72.0 / S.RAY_RANGE)))
-            if near_door:
-                reward += self.door_use_bonus
+        # USE edge discipline (0->1 near closed door rewarded; reversing active door or holding USE penalized)
+        front_idx = (62, 63, 0, 1, 2)
+        if act_arr[7] == 1:
+            if self._prev_action[7] == 1:
+                reward -= 0.008
+            elif obs_prev is not None:
+                r_hit = obs_prev["rays"]["hit_type"][list(front_idx)]
+                r_dist = obs_prev["rays"]["distance"][list(front_idx)]
+                near_door = np.any(((r_hit == RAY_DOOR) | ((r_hit == RAY_LOCKED) & (keys_sum > 0.5))) & (r_dist < (76.0 / S.RAY_RANGE)))
+                if self._prev_rising is not None and np.any(self._prev_rising):
+                    if near_door:
+                        reward -= 0.12
+                elif near_door and self.door_use_bonus > 0.0:
+                    reward += self.door_use_bonus
+        self._prev_rising = cur_rising
 
-        # 4. Combat: +0.8 per kill + aimed shot engagement bonus + -0.02 per HP lost
+        # Penalize pointless weapon switching when selected weapon has ammo
+        sel_wep = float(s_obs["vitals"][S.VITALS_INDEX["selected_weapon"]])
+        ammo_now = float(s_obs["vitals"][S.VITALS_INDEX["selected_weapon_ammo"]])
+        if act_arr[8] == 1 and self._prev_action[8] == 0 and sel_wep >= 2.0 and ammo_now > 0.5:
+            reward -= 0.04
+
+        # 4. Combat: kill reward, pistol tap-fire precision, survival HP discipline
         kills = int(st["kills"])
         if kills > self._prev_kills:
-            reward += 0.8 * (kills - self._prev_kills)
+            reward += 0.9 * (kills - self._prev_kills)
         self._prev_kills = kills
 
-        ammo_now = float(s_obs["vitals"][S.VITALS_INDEX["selected_weapon_ammo"]])
         if act_arr[6] == 1 and ammo_now < self._prev_ammo and obs_prev is not None:
-            # Reward firing while enemy is centered in front cone
             e_mask = obs_prev["visible_entities"]["mask"] > 0
             e_type = obs_prev["visible_entities"]["entity_type"]
             e_feat = obs_prev["visible_entities"]["features"]
             is_enemy = e_mask & ((e_type == 1) | (e_type == 2) | (e_type == 3))
-            if np.any(is_enemy & (np.abs(e_feat[:, 1]) < 0.28) & (e_feat[:, 2] > 0.9)):
-                reward += 0.05
+            aimed_enemy = np.any(is_enemy & (np.abs(e_feat[:, 1]) < 0.25) & (e_feat[:, 2] > 0.9))
+            tapped = self._prev_action[6] == 0
+            if aimed_enemy:
+                reward += 0.07 if (tapped or sel_wep != 2.0) else 0.01
+            else:
+                reward -= 0.015
         self._prev_ammo = ammo_now
 
         dmg_taken = float(st["damage_taken"])
         if dmg_taken > self._prev_damage:
-            reward -= 0.02 * (dmg_taken - self._prev_damage)
+            reward -= 0.035 * (dmg_taken - self._prev_damage)
         self._prev_damage = dmg_taken
 
-        # Item pickup micro-bonus (health/armor/ammo)
-        if int(st["items"]) > 0 and hasattr(self, "_prev_items"):
-            if int(st["items"]) > self._prev_items:
-                reward += 0.05 * (int(st["items"]) - self._prev_items)
+        hp_now = float(st["health"])
+        if hp_now > self._prev_health:
+            reward += 0.015 * (hp_now - self._prev_health)
+        self._prev_health = hp_now
+
+        if int(st["items"]) > self._prev_items:
+            reward += 0.06 * (int(st["items"]) - self._prev_items)
         self._prev_items = int(st["items"])
 
         # 5. Terminal exit / death
         if info.get("exit_reached", False):
-            reward += 15.0
+            reward += 25.0 + 3.0 * np.clip(hp_now / 100.0, 0.0, 1.0)
         elif st["dead"]:
-            reward -= 1.0
+            reward -= 5.0
 
         self._prev_action = act_arr.copy()
         info["aux_targets"] = self._compute_aux_targets(s_obs)
@@ -298,6 +342,8 @@ class CurriculumWadEnv(gym.Env):
         cell_bonus: float = 0.05,
         door_use_bonus: float = 0.03,
         stall_penalty: float = 0.0,
+        doom_skill: int = SKILL,
+        god_mode: bool = False,
     ):
         super().__init__()
         self.wad_specs = wad_specs
@@ -307,6 +353,8 @@ class CurriculumWadEnv(gym.Env):
         self.cell_bonus = cell_bonus
         self.door_use_bonus = door_use_bonus
         self.stall_penalty = stall_penalty
+        self.doom_skill = int(doom_skill)
+        self.god_mode = bool(god_mode)
         self.observation_space = spatial_observation_space()
         self.action_space = S.action_space()
 
@@ -328,7 +376,13 @@ class CurriculumWadEnv(gym.Env):
                 if self._env is not None:
                     self._env.close()
                 wad_path, map_name, ep_ticks = spec
-                base = FastTrainingDoomEnv(wad_path, map_name, episode_ticks=ep_ticks)
+                base = FastTrainingDoomEnv(
+                    wad_path,
+                    map_name,
+                    episode_ticks=ep_ticks,
+                    doom_skill=self.doom_skill,
+                    god_mode=self.god_mode,
+                )
                 self._env = DoomTrainingWrapper(
                     base,
                     cell_bonus=self.cell_bonus,
@@ -400,6 +454,19 @@ def build_stage_wad_specs(wad_root: str | Path, stage: str) -> tuple[list[tuple[
             for m in fd_maps:
                 specs.append((iwad, m, 3600))
                 weights.append(0.05 / len(fd_maps))
+    elif stage == "nav":
+        t2 = sorted((root / "tier2").glob("*.wad"))
+        t3 = sorted((root / "tier3").glob("*.wad"))
+        t4 = sorted((root / "tier4").glob("*.wad"))
+        for p in t2:
+            specs.append((str(p), "MAP01", 2400))
+            weights.append(0.10 / max(1, len(t2)))
+        for p in t3:
+            specs.append((str(p), "MAP01", 3200))
+            weights.append(0.45 / max(1, len(t3)))
+        for p in t4:
+            specs.append((str(p), "MAP01", 3600))
+            weights.append(0.45 / max(1, len(t4)))
     elif stage == "all":
         for idx, ticks in ((1, 2100), (2, 2400), (3, 3200), (4, 3600)):
             for p in sorted((root / f"tier{idx}").glob("*.wad")):
@@ -421,6 +488,8 @@ def make_curriculum_worker(
     cell_bonus: float,
     door_use_bonus: float,
     stall_penalty: float,
+    doom_skill: int = SKILL,
+    god_mode: bool = False,
 ) -> gym.Env:
     """Picklable worker factory kept in train/wrappers.py so workers avoid importing torch."""
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -433,4 +502,6 @@ def make_curriculum_worker(
         cell_bonus=cell_bonus,
         door_use_bonus=door_use_bonus,
         stall_penalty=stall_penalty,
+        doom_skill=doom_skill,
+        god_mode=god_mode,
     )

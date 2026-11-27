@@ -36,16 +36,17 @@ from train.wrappers import build_stage_wad_specs, make_curriculum_worker
 
 
 def _obs_to_torch(obs: dict, device: torch.device) -> dict:
+    nb = device.type == "cuda"
     return {
-        "vitals": torch.as_tensor(obs["vitals"], dtype=torch.float32, device=device),
+        "vitals": torch.from_numpy(obs["vitals"]).to(device=device, dtype=torch.float32, non_blocking=nb),
         "rays": {
-            "distance": torch.as_tensor(obs["rays"]["distance"], dtype=torch.float32, device=device),
-            "hit_type": torch.as_tensor(obs["rays"]["hit_type"], dtype=torch.long, device=device),
+            "distance": torch.from_numpy(obs["rays"]["distance"]).to(device=device, dtype=torch.float32, non_blocking=nb),
+            "hit_type": torch.from_numpy(obs["rays"]["hit_type"]).to(device=device, dtype=torch.long, non_blocking=nb),
         },
         "visible_entities": {
-            "features": torch.as_tensor(obs["visible_entities"]["features"], dtype=torch.float32, device=device),
-            "entity_type": torch.as_tensor(obs["visible_entities"]["entity_type"], dtype=torch.long, device=device),
-            "mask": torch.as_tensor(obs["visible_entities"]["mask"], dtype=torch.float32, device=device),
+            "features": torch.from_numpy(obs["visible_entities"]["features"]).to(device=device, dtype=torch.float32, non_blocking=nb),
+            "entity_type": torch.from_numpy(obs["visible_entities"]["entity_type"]).to(device=device, dtype=torch.long, non_blocking=nb),
+            "mask": torch.from_numpy(obs["visible_entities"]["mask"]).to(device=device, dtype=torch.float32, non_blocking=nb),
         },
     }
 
@@ -164,6 +165,8 @@ def train(args: argparse.Namespace) -> None:
             args.cell_bonus,
             args.door_use_bonus,
             args.stall_penalty,
+            args.doom_skill,
+            args.train_god,
         )
         for i in range(args.num_envs)
     ]
@@ -175,7 +178,11 @@ def train(args: argparse.Namespace) -> None:
 
     model = DoomSpatialMemoryNet().to(device)
     rnd = RNDModule().to(device)
-    print(f"[Stage {args.stage}] Device={device} | Params={count_parameters(model):,} | Workers={args.num_envs} | WADs={len(wad_specs)}", flush=True)
+    print(
+        f"[Stage {args.stage}] Device={device} | Params={count_parameters(model):,} | Workers={args.num_envs} | "
+        f"Skill={args.doom_skill} | God={args.train_god} | WADs={len(wad_specs)}",
+        flush=True,
+    )
 
     optimizer = torch.optim.AdamW(
         list(model.parameters()) + list(rnd.parameters()),
@@ -250,19 +257,19 @@ def train(args: argparse.Namespace) -> None:
                 global_step += n_envs
                 if step % seq_len == 0:
                     c_idx = step // seq_len
-                    buf_init_h[c_idx] = mem.gru_hidden.squeeze(0).cpu()
-                    buf_init_ego[c_idx] = mem.ego_map.cpu()
-                    buf_init_latch[c_idx] = mem.latch.cpu()
+                    buf_init_h[c_idx].copy_(mem.gru_hidden.squeeze(0), non_blocking=False)
+                    buf_init_ego[c_idx].copy_(mem.ego_map, non_blocking=False)
+                    buf_init_latch[c_idx].copy_(mem.latch, non_blocking=False)
+
+                buf_vitals[step].copy_(torch.from_numpy(obs_np["vitals"]))
+                buf_r_dist[step].copy_(torch.from_numpy(obs_np["rays"]["distance"]))
+                buf_r_hit[step].copy_(torch.from_numpy(obs_np["rays"]["hit_type"]))
+                buf_e_feat[step].copy_(torch.from_numpy(obs_np["visible_entities"]["features"]))
+                buf_e_type[step].copy_(torch.from_numpy(obs_np["visible_entities"]["entity_type"]))
+                buf_e_mask[step].copy_(torch.from_numpy(obs_np["visible_entities"]["mask"]))
+                buf_prev_actions[step].copy_(mem.prev_action, non_blocking=False)
 
                 obs_t = _obs_to_torch(obs_np, device)
-                buf_vitals[step] = obs_t["vitals"].cpu()
-                buf_r_dist[step] = obs_t["rays"]["distance"].cpu()
-                buf_r_hit[step] = obs_t["rays"]["hit_type"].cpu()
-                buf_e_feat[step] = obs_t["visible_entities"]["features"].cpu()
-                buf_e_type[step] = obs_t["visible_entities"]["entity_type"].cpu()
-                buf_e_mask[step] = obs_t["visible_entities"]["mask"].cpu()
-                buf_prev_actions[step] = mem.prev_action.cpu()
-
                 with torch.inference_mode():
                     logits, value, _, next_mem = model.forward_step(obs_t, mem)
                     dist = Bernoulli(logits=logits)
@@ -270,21 +277,13 @@ def train(args: argparse.Namespace) -> None:
                     logprob = dist.log_prob(action).sum(dim=-1)
 
                 act_np = action.cpu().numpy().astype(np.int8)
-                buf_actions[step] = action.cpu()
-                buf_logprobs[step] = logprob.cpu()
-                buf_values[step] = value.float().cpu()
+                buf_actions[step].copy_(action, non_blocking=False)
+                buf_logprobs[step].copy_(logprob, non_blocking=False)
+                buf_values[step].copy_(value.float(), non_blocking=False)
 
                 next_obs_np, rewards_np, terms_np, truncs_np, infos = envs.step(act_np)
                 dones_np = np.logical_or(terms_np, truncs_np)
                 aux_np, ep_metrics_list = _extract_aux_and_metrics(infos, n_envs)
-
-                # RND intrinsic novelty reward (training-only exploration signal)
-                if args.rnd_coef > 0.0:
-                    with torch.inference_mode():
-                        rnd_err = rnd(obs_t).cpu().numpy()
-                    rnd_ema_var = 0.99 * rnd_ema_var + 0.01 * max(1e-6, float(np.var(rnd_err) + np.mean(rnd_err) ** 2))
-                    rnd_bonus = np.clip(args.rnd_coef * rnd_err / np.sqrt(rnd_ema_var), 0.0, 0.15).astype(np.float32)
-                    rewards_np = rewards_np + rnd_bonus
 
                 # Proper SAME_STEP truncation bootstrapping: add gamma * V(final_obs) when truncated & not terminated
                 trunc_only = np.logical_and(truncs_np, np.logical_not(terms_np))
@@ -305,9 +304,9 @@ def train(args: argparse.Namespace) -> None:
                             _, t_vals, _, _ = model.forward_step(fo_t, trunc_mem)
                         rewards_np[t_idx] = rewards_np[t_idx] + args.gamma * t_vals.cpu().numpy()
 
-                buf_rewards[step] = torch.from_numpy(rewards_np.astype(np.float32))
-                buf_dones[step] = torch.from_numpy(dones_np.astype(np.float32))
-                buf_aux[step] = torch.from_numpy(aux_np)
+                buf_rewards[step].copy_(torch.from_numpy(rewards_np.astype(np.float32)))
+                buf_dones[step].copy_(torch.from_numpy(dones_np.astype(np.float32)))
+                buf_aux[step].copy_(torch.from_numpy(aux_np))
 
                 ep_rewards += rewards_np
                 for i in range(n_envs):
@@ -340,6 +339,21 @@ def train(args: argparse.Namespace) -> None:
                     )
                 obs_np = next_obs_np
 
+            # Vectorized RND intrinsic novelty reward once per rollout (eliminates per-step GPU syncs)
+            if args.rnd_coef > 0.0:
+                with torch.inference_mode():
+                    rnd_obs = {
+                        "vitals": buf_vitals.reshape(-1, VITALS_DIM).to(device),
+                        "rays": {
+                            "distance": buf_r_dist.reshape(-1, NUM_RAYS).to(device),
+                            "hit_type": buf_r_hit.reshape(-1, NUM_RAYS).to(device),
+                        },
+                    }
+                    rnd_err = rnd(rnd_obs).reshape(n_steps, n_envs).cpu()
+                rnd_ema_var = 0.98 * rnd_ema_var + 0.02 * max(1e-6, float(rnd_err.var() + rnd_err.mean() ** 2))
+                rnd_bonus = torch.clamp(args.rnd_coef * rnd_err / np.sqrt(rnd_ema_var), 0.0, 0.12)
+                buf_rewards.add_(rnd_bonus)
+
             # Bootstrap value for GAE
             with torch.inference_mode():
                 obs_t = _obs_to_torch(obs_np, device)
@@ -369,24 +383,24 @@ def train(args: argparse.Namespace) -> None:
                 x = x.permute(2, 0, 1, *range(3, x.ndim))
                 return x.reshape(total_chunks, seq_len, *x.shape[3:])
 
-            c_vitals = to_chunks(buf_vitals)
-            c_r_dist = to_chunks(buf_r_dist)
-            c_r_hit = to_chunks(buf_r_hit)
-            c_e_feat = to_chunks(buf_e_feat)
-            c_e_type = to_chunks(buf_e_type)
-            c_e_mask = to_chunks(buf_e_mask)
-            c_actions = to_chunks(buf_actions)
-            c_prev_actions = to_chunks(buf_prev_actions)
-            c_logprobs = to_chunks(buf_logprobs)
-            c_returns = to_chunks(returns)
-            c_advs = to_chunks(advantages)
-            c_values = to_chunks(buf_values)
-            c_dones = to_chunks(buf_dones)
-            c_aux = to_chunks(buf_aux)
+            c_vitals = to_chunks(buf_vitals).to(device)
+            c_r_dist = to_chunks(buf_r_dist).to(device)
+            c_r_hit = to_chunks(buf_r_hit).to(device)
+            c_e_feat = to_chunks(buf_e_feat).to(device)
+            c_e_type = to_chunks(buf_e_type).to(device)
+            c_e_mask = to_chunks(buf_e_mask).to(device)
+            c_actions = to_chunks(buf_actions).to(device)
+            c_prev_actions = to_chunks(buf_prev_actions).to(device)
+            c_logprobs = to_chunks(buf_logprobs).to(device)
+            c_returns = to_chunks(returns).to(device)
+            c_advs = to_chunks(advantages).to(device)
+            c_values = to_chunks(buf_values).to(device)
+            c_dones = to_chunks(buf_dones).to(device)
+            c_aux = to_chunks(buf_aux).to(device)
 
-            c_init_h = buf_init_h.permute(1, 0, 2).reshape(total_chunks, 256)
-            c_init_ego = buf_init_ego.permute(1, 0, 2, 3, 4).reshape(total_chunks, EGO_CHANNELS, EGO_GRID_SIZE, EGO_GRID_SIZE)
-            c_init_latch = buf_init_latch.permute(1, 0, 2).reshape(total_chunks, 2)
+            c_init_h = buf_init_h.permute(1, 0, 2).reshape(total_chunks, 256).to(device)
+            c_init_ego = buf_init_ego.permute(1, 0, 2, 3, 4).reshape(total_chunks, EGO_CHANNELS, EGO_GRID_SIZE, EGO_GRID_SIZE).to(device)
+            c_init_latch = buf_init_latch.permute(1, 0, 2).reshape(total_chunks, 2).to(device)
 
             # Entropy annealing
             progress = min(1.0, max(global_step / max(1, args.total_steps), (time.perf_counter() - start_time) / max(1.0, max_seconds) if max_seconds < float("inf") else 0.0))
@@ -394,34 +408,34 @@ def train(args: argparse.Namespace) -> None:
 
             model.train()
             pg_losses, v_losses, aux_losses, ents = [], [], [], []
-            perm = np.arange(total_chunks)
+            perm = torch.randperm(total_chunks, device=device)
             for _ in range(args.n_epochs):
-                np.random.shuffle(perm)
+                perm = perm[torch.randperm(total_chunks, device=device)]
                 for start in range(0, total_chunks, chunks_per_mb):
                     mb = perm[start : start + chunks_per_mb]
                     obs_mb = {
-                        "vitals": c_vitals[mb].to(device),
-                        "rays": {"distance": c_r_dist[mb].to(device), "hit_type": c_r_hit[mb].to(device)},
+                        "vitals": c_vitals[mb],
+                        "rays": {"distance": c_r_dist[mb], "hit_type": c_r_hit[mb]},
                         "visible_entities": {
-                            "features": c_e_feat[mb].to(device),
-                            "entity_type": c_e_type[mb].to(device),
-                            "mask": c_e_mask[mb].to(device),
+                            "features": c_e_feat[mb],
+                            "entity_type": c_e_type[mb],
+                            "mask": c_e_mask[mb],
                         },
                     }
                     init_mem_mb = AgentMemoryState(
-                        gru_hidden=c_init_h[mb].unsqueeze(0).to(device),
-                        ego_map=c_init_ego[mb].to(device),
-                        latch=c_init_latch[mb].to(device),
+                        gru_hidden=c_init_h[mb].unsqueeze(0),
+                        ego_map=c_init_ego[mb],
+                        latch=c_init_latch[mb],
                         prev_action=torch.zeros((len(mb), NUM_ACTIONS), dtype=torch.float32, device=device),
                     )
-                    dones_mb = c_dones[mb].to(device)
-                    pa_mb = c_prev_actions[mb].to(device)
-                    act_mb = c_actions[mb].to(device)
-                    old_lp_mb = c_logprobs[mb].to(device)
-                    ret_mb = c_returns[mb].to(device)
-                    adv_mb = c_advs[mb].to(device)
-                    old_v_mb = c_values[mb].to(device)
-                    aux_mb = c_aux[mb].to(device)
+                    dones_mb = c_dones[mb]
+                    pa_mb = c_prev_actions[mb]
+                    act_mb = c_actions[mb]
+                    old_lp_mb = c_logprobs[mb]
+                    ret_mb = c_returns[mb]
+                    adv_mb = c_advs[mb]
+                    old_v_mb = c_values[mb]
+                    aux_mb = c_aux[mb]
 
                     adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
 
@@ -486,9 +500,10 @@ def train(args: argparse.Namespace) -> None:
 
                 # Composite checkpoint selection score matching evaluation priorities
                 score = exit_rate * 2.0 + key_rate * 0.6 + mean_locked * 0.8 + mean_r
-                is_best = (len(recent_ep_rewards) >= 10 and score > best_score) or (best_score < -1e8 and update_idx >= 1)
-                if is_best:
-                    best_score = max(best_score, score)
+                has_episodes = len(recent_ep_rewards) >= 10
+                is_best = (has_episodes and score > best_score) or (not (ckpt_dir / "best_weights.pt").exists())
+                if has_episodes and score > best_score:
+                    best_score = score
                 save_checkpoint(ckpt_dir, model, optimizer, global_step, score, recent_ckpts, is_best=is_best)
     finally:
         envs.close()
@@ -505,14 +520,14 @@ def train(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Train DoomSpatialMemoryNet with Vectorized Recurrent PPO")
-    ap.add_argument("--stage", default="1", choices=["1", "2", "3", "4", "all"], help="Curriculum stage")
+    ap.add_argument("--stage", default="1", choices=["1", "2", "3", "4", "nav", "all"], help="Curriculum stage")
     ap.add_argument("--wad-dir", default="train/generated_wads", help="Generated WADs directory")
     ap.add_argument("--ckpt-dir", default="train/checkpoints", help="Checkpoint directory")
     ap.add_argument("--init-from", default="", help="Path to checkpoint/weights to initialize from")
-    ap.add_argument("--num-envs", type=int, default=12, help="Parallel AsyncVectorEnv workers")
+    ap.add_argument("--num-envs", type=int, default=24, help="Parallel AsyncVectorEnv workers")
     ap.add_argument("--n-steps", type=int, default=256, help="Rollout steps per worker")
     ap.add_argument("--seq-len", type=int, default=32, help="Truncated BPTT sequence chunk length")
-    ap.add_argument("--batch-size", type=int, default=512, help="PPO minibatch transitions")
+    ap.add_argument("--batch-size", type=int, default=1024, help="PPO minibatch transitions")
     ap.add_argument("--n-epochs", type=int, default=4, help="PPO epochs per rollout")
     ap.add_argument("--lr", type=float, default=3e-4, help="Learning rate")
     ap.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
@@ -523,10 +538,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--rnd-coef", type=float, default=0.03, help="RND intrinsic curiosity reward scale")
     ap.add_argument("--ent-start", type=float, default=0.03, help="Initial entropy coefficient")
     ap.add_argument("--ent-end", type=float, default=0.005, help="Final entropy coefficient")
-    ap.add_argument("--wad-episodes", type=int, default=32, help="Episodes per WAD before rotating")
-    ap.add_argument("--cell-bonus", type=float, default=0.05, help="New 128x128 cell visitation reward")
-    ap.add_argument("--door-use-bonus", type=float, default=0.03, help="Door USE discovery shaping reward")
+    ap.add_argument("--wad-episodes", type=int, default=48, help="Episodes per WAD before rotating")
+    ap.add_argument("--cell-bonus", type=float, default=0.05, help="New 96x96 cell visitation reward")
+    ap.add_argument("--door-use-bonus", type=float, default=0.12, help="Door USE discovery shaping reward")
     ap.add_argument("--stall-penalty", type=float, default=0.0, help="Penalty if stuck <16 units over 8 steps")
+    ap.add_argument("--doom-skill", type=int, default=3, help="Training-only Doom skill level (1..5)")
+    ap.add_argument("--train-god", action="store_true", help="Training-only iddqd god mode for navigation/keycard pretraining")
     ap.add_argument("--total-steps", type=int, default=5_000_000, help="Max total environment steps")
     ap.add_argument("--max-minutes", type=float, default=0.0, help="Wall-clock cap in minutes (0 = no cap)")
     ap.add_argument("--log-interval", type=int, default=50_000, help="Steps between log & checkpoint prints")

@@ -227,4 +227,5 @@ _vizdoom.ini
 train/generated_wads/
 train/checkpoints/
 train/checkpoints_v2/
+train/checkpoints_v3/
 
